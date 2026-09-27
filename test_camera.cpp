@@ -72,7 +72,7 @@ cv::Mat stringToEmbedding(const std::string& str) {
 
 // ===== ดึง embedding + ชื่อของ student_id จาก SQLite =====
 // คืนค่า true ถ้าพบ, เขียนผลลัพธ์ลง outEmbedding และ outName
-bool loadStudentEmbedding(sqlite3* db, const std::string& studentId,
+    bool loadStudentEmbedding(sqlite3* db, const std::string& studentId,
                            cv::Mat& outEmbedding, std::string& outName) {
     const char* sql = "SELECT name, embedding FROM students WHERE student_id = ?;";
     sqlite3_stmt* stmt = nullptr;
@@ -111,9 +111,11 @@ std::string jsonEscape(const std::string& s) {
 
 // ===== Phase 3: query behavior_log ล่าสุด N แถวจาก SQLite แล้วเขียนทับ status.json =====
 // เรียกทุก 1-2 วินาที (คุมความถี่จาก loop หลัก ไม่ query ทุกเฟรม เพราะ query จาก SQLite ทุกเฟรมจะหนักเกินไป)
-void exportStatusJson(sqlite3* db, const std::string& jsonPath,
+    void exportStatusJson(sqlite3* db, const std::string& jsonPath,
                        int faceCount, double smoothedConf, bool showOrangeBox,
-                       const std::string& studentName, bool identityVerified) {
+                       bool lowConfAlertShown, bool noFaceAlertShown,
+                       const std::string& studentName, bool identityVerified,
+                       bool examLocked = false, double examLockScore = 0.0) {
     const char* sql = "SELECT id, timestamp, student_id, event_type, severity, note "
                        "FROM behavior_log ORDER BY id DESC LIMIT 20;";
     sqlite3_stmt* stmt = nullptr;
@@ -129,8 +131,11 @@ void exportStatusJson(sqlite3* db, const std::string& jsonPath,
     json << "  \"live_status\": {\n";
     json << "    \"face_count\": " << faceCount << ",\n";
     json << "    \"confidence\": " << smoothedConf << ",\n";
-    json << "    \"alert_active\": " << (showOrangeBox ? "true" : "false") << ",\n";
+    bool alertActive = lowConfAlertShown || noFaceAlertShown || examLocked || (faceCount > 1);
+    json << "  \"alert_active\": " << (alertActive ? "true" : "false") << ",\n";
     json << "    \"identity_verified\": " << (identityVerified ? "true" : "false") << ",\n";
+    json << "    \"exam_locked\": " << (examLocked ? "true" : "false") << ",\n";
+    json << "    \"mismatch_score\": " << examLockScore << ",\n";
     json << "    \"student_name\": \"" << jsonEscape(studentName) << "\"\n";
     json << "  },\n";
     json << "  \"alerts\": [\n";
@@ -304,14 +309,30 @@ std::getline(std::cin, STUDENT_ID);
                          "ยืนยันตัวตนสำเร็จ score=" + std::to_string(score));
             } else {
                 std::cout << "[MISMATCH] " << storedName << " (" << STUDENT_ID << ") score=" << score
-                          << " - ล็อกการสอบ" << std::endl;
+              << " - ล็อกการสอบ" << std::endl;
                 logEvent(db, STUDENT_ID, "identity_mismatch", 5,
-                         "ตรวจพบบุคคลไม่ตรงกับที่ลงทะเบียน score=" + std::to_string(score));
-                cap.release();
-                cv::destroyAllWindows();
-                sqlite3_close(db);
-                return -1; // หยุดโปรแกรมทันทีถ้าไม่ตรงตัวตน (ยังไม่มี ESP32/dashboard lock จริง)
-            }
+                 "ตรวจพบบุคคลไม่ตรงกับที่ลงทะเบียน score=" + std::to_string(score));
+
+                         // ล็อกหน้าจอสอบ (จำลองแทน ESP32) - ค้างสถานะไว้ ไม่ปิดโปรแกรม
+             bool examLocked = true;
+             while (true) {
+                cv::Mat lockFrame = verifyFrame.clone();
+                cv::putText(lockFrame, "EXAM LOCKED - IDENTITY MISMATCH",
+                    cv::Point(30, 60), cv::FONT_HERSHEY_SIMPLEX, 0.9,
+                    cv::Scalar(0, 0, 255), 2);
+                cv::imshow("SmartDesk - Face Detection", lockFrame);
+
+                exportStatusJson(db, STATUS_JSON_PATH, 0, 0.0, false,
+                  false, false, storedName, false, true, score);// ฟังก์ชันใหม่ หรือ export ปกติ + flag
+
+            if (cv::waitKey(500) == 'q') break; // อาจารย์กด q เพื่อปลดล็อก/จบ
+    }
+
+    cap.release();
+    cv::destroyAllWindows();
+    sqlite3_close(db);
+    return -1;
+}
         }
 
         if (cv::waitKey(1) == 'q') {
@@ -348,8 +369,11 @@ std::getline(std::cin, STUDENT_ID);
     bool showOrangeBox = false;          // สถานะกรอบสี ณ ปัจจุบัน (หลัง hysteresis)
 
     cv::Mat frame;
+    auto lastReverifyTime = std::chrono::steady_clock::now();
+    const double REVERIFY_INTERVAL_SECONDS = 30.0; // เช็คตัวตนซ้ำทุก 30 วิ
     while (true) {
         cap >> frame;
+        
         if (frame.empty()) break;
 
         cv::Mat blob = cv::dnn::blobFromImage(
@@ -393,11 +417,12 @@ std::getline(std::cin, STUDENT_ID);
         }
                 // ----- ตรวจมุมหันหน้าด้วย YuNet landmarks (ไม่ขึ้นกับแสง ต่างจาก confidence ของ SSD) -----
         double turnRatio = 1.0; // ค่าเริ่มต้น = ถือว่าหน้าตรง ถ้าตรวจไม่ได้
+        int bestIdx = -1;// ค่าเริ่มต้น = ถือว่าหน้าตรง ถ้าตรวจไม่ได้
         cv::Mat yunetFaces;
         detector->detect(frame, yunetFaces);
         if (yunetFaces.rows > 0) {
             // เลือกหน้าที่ใหญ่ที่สุด (พื้นที่กรอบมากสุด) เผื่อมีหลายหน้าในเฟรม
-            int bestIdx = 0;
+            bestIdx = 0;
             float bestArea = 0.0f;
             for (int i = 0; i < yunetFaces.rows; i++) {
                 float w = yunetFaces.at<float>(i, 2);
@@ -436,7 +461,39 @@ std::getline(std::cin, STUDENT_ID);
 
             cv::rectangle(frame, cv::Point(fb.x1, fb.y1), cv::Point(fb.x2, fb.y2), boxColor, 2);
         }
+            // ===== Re-verify: เช็คตัวตนซ้ำทุก REVERIFY_INTERVAL_SECONDS วินาที กันการสลับตัว =====
+        auto nowReverify = std::chrono::steady_clock::now();
+        double sinceReverify = std::chrono::duration<double>(nowReverify - lastReverifyTime).count();
+        if (sinceReverify >= REVERIFY_INTERVAL_SECONDS && faceCount > 0) {
+             lastReverifyTime = nowReverify;
 
+    cv::Mat reAligned, reFeature;
+    recognizer->alignCrop(frame, yunetFaces.row(bestIdx), reAligned);
+    recognizer->feature(reAligned, reFeature);
+    reFeature = reFeature.clone();
+
+    double reScore = recognizer->match(storedEmbedding, reFeature, cv::FaceRecognizerSF::FR_COSINE);
+    if (reScore <= COSINE_THRESHOLD) {
+        std::cout << "[RE-VERIFY MISMATCH] score=" << reScore << std::endl;
+        logEvent(db, STUDENT_ID, "identity_mismatch", 5,
+            "ตรวจพบการสลับตัวระหว่างสอบ score=" + std::to_string(reScore));
+
+        while (true) {
+            cv::Mat lockFrame = frame.clone();
+            cv::putText(lockFrame, "EXAM LOCKED - IDENTITY MISMATCH",
+                        cv::Point(30, 60), cv::FONT_HERSHEY_SIMPLEX, 0.9,
+                        cv::Scalar(0, 0, 255), 2);
+            cv::imshow("SmartDesk - Face Detection", lockFrame);
+            exportStatusJson(db, STATUS_JSON_PATH, 0, 0.0, false,
+                              false, false, storedName, false, true, reScore);
+            if (cv::waitKey(500) == 'q') break;
+        }
+        cap.release();
+        cv::destroyAllWindows();
+        sqlite3_close(db);
+        return -1;
+    }
+}
         // ===== เช็คกติกาที่ 1: ไม่พบใบหน้า =====
         if (faceCount > 0) {
             lastFaceSeenTime = std::chrono::steady_clock::now();
@@ -491,7 +548,7 @@ std::getline(std::cin, STUDENT_ID);
             double sinceLastExport = std::chrono::duration<double>(now - lastJsonExportTime).count();
             if (sinceLastExport >= JSON_EXPORT_INTERVAL_SECONDS) {
                 exportStatusJson(db, STATUS_JSON_PATH, faceCount, smoothedConf, showOrangeBox,
-                  storedName, true);
+                lowConfAlertShown, noFaceAlertShown, storedName, true);
                 lastJsonExportTime = now;
             }
         }

@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SmartDesk - Exam Proctor Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1115;
+    --panel: #171a21;
+    --border: #2a2e38;
+    --text: #e6e8eb;
+    --muted: #8a8f98;
+    --green: #2ecc71;
+    --yellow: #f1c40f;
+    --orange: #e67e22;
+    --red: #e74c3c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    padding: 24px;
+  }
+  h1 { font-size: 20px; margin: 0 0 4px; }
+  .updated { color: var(--muted); font-size: 13px; margin-bottom: 20px; }
+
+  .top-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 16px;
+  }
+  .card .label {
+    color: var(--muted);
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin-bottom: 8px;
+  }
+  .card .value {
+    font-size: 22px;
+    font-weight: 600;
+  }
+  .badge {
+    display: inline-block;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 600;
+  }
+  .badge.ok { background: rgba(46,204,113,0.15); color: var(--green); }
+  .badge.bad { background: rgba(231,76,60,0.15); color: var(--red); }
+  .badge.idle { background: rgba(138,143,152,0.15); color: var(--muted); }
+
+  #alertBanner {
+    display: none;
+    background: rgba(231,76,60,0.15);
+    border: 1px solid var(--red);
+    color: var(--red);
+    padding: 12px 16px;
+    border-radius: 10px;
+    font-weight: 600;
+    margin-bottom: 20px;
+  }
+
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    text-align: left;
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border);
+    font-size: 14px;
+  }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; text-transform: uppercase; }
+  tr.sev-0 { border-left: 3px solid var(--green); }
+  tr.sev-1 { border-left: 3px solid var(--yellow); }
+  tr.sev-2 { border-left: 3px solid var(--orange); }
+  tr.sev-3 { border-left: 3px solid var(--red); }
+  td.sev-cell { font-weight: 600; }
+  .sev-0 td.sev-cell { color: var(--green); }
+  .sev-1 td.sev-cell { color: var(--yellow); }
+  .sev-2 td.sev-cell { color: var(--orange); }
+  .sev-3 td.sev-cell { color: var(--red); }
+
+  .status-dot {
+    display: inline-block;
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    margin-right: 8px;
+    background: var(--muted);
+  }
+  #connState.online .status-dot { background: var(--green); }
+  #connState.offline .status-dot { background: var(--red); }
+</style>
+</head>
+<body>
+
+  <h1>SmartDesk — Exam Proctor Dashboard</h1>
+  <div class="updated">
+    <span id="connState" class="offline"><span class="status-dot"></span><span id="connText">กำลังเชื่อมต่อ...</span></span>
+    &nbsp;·&nbsp; อัปเดตล่าสุด: <span id="updatedAt">-</span>
+  </div>
+
+  <div id="alertBanner">⚠ ตรวจพบความผิดปกติ — กรุณาตรวจสอบ</div>
+
+  <div class="top-grid">
+    <div class="card">
+      <div class="label">จำนวนใบหน้า</div>
+      <div class="value" id="faceCount">-</div>
+    </div>
+    <div class="card">
+      <div class="label">ความชัดเจนของภาพ</div>
+      <div class="value" id="confidence">-</div>
+    </div>
+    <div class="card">
+      <div class="label">การยืนยันตัวตน</div>
+      <div class="value" id="identityBadge">-</div>
+    </div>
+    <div class="card">
+      <div class="label">นักเรียน</div>
+      <div class="value" id="studentName">-</div>
+    </div>
+  </div>
+
+  <h2 style="font-size:16px; margin-bottom: 12px;">ประวัติเหตุการณ์ (Alerts)</h2>
+  <table>
+    <thead>
+      <tr>
+        <th>เวลา</th>
+        <th>รหัสนักเรียน</th>
+        <th>เหตุการณ์</th>
+        <th>ระดับ</th>
+        <th>รายละเอียด</th>
+      </tr>
+    </thead>
+    <tbody id="alertsBody">
+      <tr><td colspan="5" style="color:var(--muted);">ยังไม่มีข้อมูล</td></tr>
+    </tbody>
+  </table>
+
+  <script>
+    const POLL_INTERVAL_MS = 1500;
+    const STATUS_URL = "status.json";
+
+    const eventTypeLabels = {
+      no_face: "ไม่พบใบหน้า",
+      multiple_faces: "พบหลายใบหน้า",
+      turned_face: "หันหน้าออกจากกล้อง",
+      identity_verified: "ยืนยันตัวตนสำเร็จ",
+      identity_mismatch: "ยืนยันตัวตนไม่ตรง"
+    };
+
+    function fmtEventType(type) {
+      return eventTypeLabels[type] || type;
+    }
+
+    function setConnState(online) {
+      const el = document.getElementById("connState");
+      const text = document.getElementById("connText");
+      el.className = online ? "online" : "offline";
+      text.textContent = online ? "เชื่อมต่ออยู่" : "ขาดการเชื่อมต่อ";
+    }
+
+    function render(data) {
+      document.getElementById("updatedAt").textContent = data.updated_at || "-";
+
+      const live = data.live_status || {};
+      document.getElementById("faceCount").textContent = live.face_count ?? "-";
+
+      const confEl = document.getElementById("confidence");
+      if (typeof live.confidence === "number") {
+        const pct = Math.round(live.confidence * 100);
+        let label, color;
+        if (live.confidence >= 0.85) { label = "ชัดเจนดี"; color = "var(--green)"; }
+        else if (live.confidence >= 0.6) { label = "ปานกลาง"; color = "var(--yellow)"; }
+        else { label = "ไม่ชัดเจน"; color = "var(--red)"; }
+        confEl.innerHTML = `${pct}% <span style="font-size:13px; color:${color}; font-weight:600;">(${label})</span>`;
+      } else {
+        confEl.textContent = "-";
+      }
+
+      const identityEl = document.getElementById("identityBadge");
+      if (live.identity_verified === true) {
+        identityEl.innerHTML = '<span class="badge ok">Verified</span>';
+      } else if (live.identity_verified === false) {
+        identityEl.innerHTML = '<span class="badge bad">Not Verified</span>';
+      } else {
+        identityEl.innerHTML = '<span class="badge idle">-</span>';
+      }
+
+      document.getElementById("studentName").textContent = live.student_name || "-";
+
+      const banner = document.getElementById("alertBanner");
+      banner.style.display = live.alert_active ? "block" : "none";
+
+      const alerts = data.alerts || [];
+      const tbody = document.getElementById("alertsBody");
+      if (alerts.length === 0) {
+        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted);">ยังไม่มีข้อมูล</td></tr>';
+        return;
+      }
+
+      tbody.innerHTML = alerts.map(a => {
+        const sev = typeof a.severity === "number" ? a.severity : 0;
+        return `
+          <tr class="sev-${sev}">
+            <td>${a.timestamp ?? "-"}</td>
+            <td>${a.student_id ?? "-"}</td>
+            <td>${fmtEventType(a.event_type)}</td>
+            <td class="sev-cell">${sev}</td>
+            <td>${a.note ?? ""}</td>
+          </tr>`;
+      }).join("");
+    }
+
+    async function poll() {
+      try {
+        const res = await fetch(STATUS_URL + "?t=" + Date.now(), { cache: "no-store" });
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        setConnState(true);
+        render(data);
+      } catch (err) {
+        setConnState(false);
+        console.error("poll error:", err);
+      }
+    }
+
+    poll();
+    setInterval(poll, POLL_INTERVAL_MS);
+  </script>
+
+</body>
+</html>
