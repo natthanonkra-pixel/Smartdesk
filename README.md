@@ -4,7 +4,7 @@
 
 SmartDesk is a computer engineering project that helps exam instructors detect suspicious behavior during an exam. A webcam at the student's desk feeds into a C++ / OpenCV pipeline that first **verifies the student's identity**, then **monitors behavior** in real time. Every event is logged to SQLite, exported as JSON, and displayed live on a **web dashboard** for the instructor.
 
-> **Status:** A working end-to-end prototype on a single PC (camera → detection → logging → dashboard), which has passed integration testing (Phase 5). What's still missing is real ESP32 hardware for physical alerts, and showing the mismatched person's photo on the dashboard. See [Roadmap](#roadmap).
+> **Status:** A working end-to-end prototype on a single PC (camera → detection → logging → dashboard), which has passed integration testing (Phase 5). What's still missing is real ESP32 hardware for physical alerts. See [Roadmap](#roadmap).
 
 <!-- TODO: add a demo GIF or screenshots under docs/ and link them here, e.g. ![demo](docs/demo.gif) -->
 
@@ -22,7 +22,7 @@ SmartDesk is a computer engineering project that helps exam instructors detect s
 | Status export to `status.json` for the dashboard | ✅ Done |
 | **Web dashboard for the instructor** (HTML/JS) with live status and a severity-colored alert table | ✅ Done |
 | **Exam lock on identity mismatch** (both at start and mid-exam) with a dashboard alert | ✅ Done |
-| Showing the mismatched person's photo on the dashboard | 🚧 Planned |
+| **Photo of the mismatched person** captured on lock and shown on the dashboard | ✅ Done |
 | ESP32 hardware alert (red LED + silent buzzer over USB serial) | 🚧 Planned (no board yet) |
 
 ## How It Works
@@ -58,9 +58,9 @@ flowchart LR
 
 Turn detection uses a 5-frame moving average and separate enter/exit thresholds (hysteresis), which fixes the box-flickering issue caused by using raw per-frame confidence directly. All parameters are constants near the top of `test_camera.cpp` and are tunable.
 
-**3. On Identity Mismatch — Exam Lock** Whether it happens at the start of the exam or mid-exam (via re-verification), the system logs `identity_mismatch` and holds an "EXAM LOCKED" message on the camera window, continuously exporting the locked status to the dashboard until the instructor presses `Q` to confirm the unlock/exit.
+**3. On Identity Mismatch — Exam Lock** Whether it happens at the start of the exam or mid-exam (via re-verification), the system logs `identity_mismatch`, saves a photo of the person in front of the camera, and holds an "EXAM LOCKED" message on the camera window, continuously exporting the locked status to the dashboard until the instructor presses `Q` to confirm the unlock/exit.
 
-**4. Logging and Export** All events (`no_face`, `multiple_faces`, `turned_face`, `identity_verified`, `identity_mismatch`) are logged to the `behavior_log` table (`id`, `timestamp`, `student_id`, `event_type`, `severity`, `note`), and the system writes `status.json` (including `identity_verified`, `student_name`, `alert_active`, `exam_locked`, `mismatch_score`) for the dashboard to poll every 1.5 seconds.
+**4. Logging and Export** All events (`no_face`, `multiple_faces`, `turned_face`, `identity_verified`, `identity_mismatch`) are logged to the `behavior_log` table (`id`, `timestamp`, `student_id`, `event_type`, `severity`, `note`), and the system writes `status.json` (including `identity_verified`, `student_name`, `alert_active`, `exam_locked`, `mismatch_photo`) for the dashboard to poll every 1.5 seconds.
 
 ## Web Dashboard
 
@@ -68,6 +68,7 @@ Run with `python -m http.server` and open `http://localhost:8000`. The dashboard
 
 - Face count, image clarity (confidence converted to a % with a plain-language label like "Good"), identity verification status, and student name
 - A red alert banner whenever an abnormal event occurs or the exam is locked
+- The photo of the mismatched person (shown only while the exam is locked)
 - A full event history table, color-coded by severity
 
 ## Tech Stack
@@ -137,7 +138,7 @@ Tested on a single PC, running the camera pipeline, SQLite, and dashboard concur
 
 ## Privacy
 
-Face photos, the SQLite database, and test videos are **not** included in this repository (see `.gitignore`). Enroll your own test face locally. The face models are third-party files from the OpenCV model zoo and their original authors.
+Face photos (including the photo captured on an identity mismatch, `mismatch_latest.jpg`), the SQLite database, and test videos are **not** included in this repository (see `.gitignore`). Enroll your own test face locally. The face models are third-party files from the OpenCV model zoo and their original authors.
 
 ## Known Limitations
 
@@ -145,14 +146,11 @@ Face photos, the SQLite database, and test videos are **not** included in this r
 - Rule thresholds were manually tuned on a small set of videos and may produce false positives in poor lighting or unusual camera angles (e.g. looking down at paper can be mistaken for turning away)
 - The student ID must be typed in manually at startup; there's no registration flow beyond `enroll_student`
 - No real ESP32 hardware yet — the red-light/buzzer alert is simulated via `status.json` and the dashboard only
-- Only tested with one enrolled student (Natthanon) so far; not yet tested with multiple students
-- On a mismatch, the system doesn't yet show the mismatched person's photo on the dashboard (only a similarity score is logged)
+- Tested with 3 enrolled students so far; larger groups haven't been tried
 
 ## Roadmap
 
-- [ ] Show the mismatched person's photo on the dashboard (capture the frame on mismatch)
 - [ ] ESP32 over USB serial: red LED and silent buzzer
-- [ ] Test with multiple enrolled students
 - [ ] Reproducible builds via a `vcpkg.json` manifest
 
 ## Author

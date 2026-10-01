@@ -15,7 +15,8 @@
 const std::string YUNET_MODEL = "C:/Users/Administrator/Desktop/Smartdesk/face_detection_yunet_2023mar.onnx";
 const std::string SFACE_MODEL = "C:/Users/Administrator/Desktop/Smartdesk/face_recognition_sface_2021dec.onnx";
 const double COSINE_THRESHOLD = 0.363;
-
+const std::string MISMATCH_PHOTO_PATH = "C:/Users/Administrator/Desktop/Smartdesk/mismatch_latest.jpg"; // ที่อยู่เต็ม ไว้เซฟรูป
+const std::string MISMATCH_PHOTO_NAME = "mismatch_latest.jpg"; // ชื่อสั้น ไว้ส่งให้ dashboard
 // ===== คืนค่าเวลาปัจจุบันเป็น string รูปแบบ "YYYY-MM-DD HH:MM:SS" =====
 std::string currentTimestamp() {
     auto now = std::chrono::system_clock::now();
@@ -135,7 +136,7 @@ std::string jsonEscape(const std::string& s) {
     json << "  \"alert_active\": " << (alertActive ? "true" : "false") << ",\n";
     json << "    \"identity_verified\": " << (identityVerified ? "true" : "false") << ",\n";
     json << "    \"exam_locked\": " << (examLocked ? "true" : "false") << ",\n";
-    json << "    \"mismatch_score\": " << examLockScore << ",\n";
+    json << "    \"mismatch_photo\": \"" << (examLocked ? MISMATCH_PHOTO_NAME : "") << "\",\n";
     json << "    \"student_name\": \"" << jsonEscape(studentName) << "\"\n";
     json << "  },\n";
     json << "  \"alerts\": [\n";
@@ -309,13 +310,15 @@ std::getline(std::cin, STUDENT_ID);
                          "ยืนยันตัวตนสำเร็จ score=" + std::to_string(score));
             } else {
                 std::cout << "[MISMATCH] " << storedName << " (" << STUDENT_ID << ") score=" << score
-              << " - ล็อกการสอบ" << std::endl;
+                         << " - ล็อกการสอบ" << std::endl;
                 logEvent(db, STUDENT_ID, "identity_mismatch", 5,
-                 "ตรวจพบบุคคลไม่ตรงกับที่ลงทะเบียน score=" + std::to_string(score));
+                    "ตรวจพบบุคคลไม่ตรงกับที่ลงทะเบียน score=" + std::to_string(score));
 
-                         // ล็อกหน้าจอสอบ (จำลองแทน ESP32) - ค้างสถานะไว้ ไม่ปิดโปรแกรม
-             bool examLocked = true;
-             while (true) {
+                 cv::imwrite(MISMATCH_PHOTO_PATH, verifyFrame);   // ← เพิ่มบรรทัดนี้
+
+    // ล็อกหน้าจอสอบ ...
+                 bool examLocked = true;
+                  while (true) {
                 cv::Mat lockFrame = verifyFrame.clone();
                 cv::putText(lockFrame, "EXAM LOCKED - IDENTITY MISMATCH",
                     cv::Point(30, 60), cv::FONT_HERSHEY_SIMPLEX, 0.9,
@@ -477,7 +480,7 @@ std::getline(std::cin, STUDENT_ID);
         std::cout << "[RE-VERIFY MISMATCH] score=" << reScore << std::endl;
         logEvent(db, STUDENT_ID, "identity_mismatch", 5,
             "ตรวจพบการสลับตัวระหว่างสอบ score=" + std::to_string(reScore));
-
+            cv::imwrite(MISMATCH_PHOTO_PATH, frame);
         while (true) {
             cv::Mat lockFrame = frame.clone();
             cv::putText(lockFrame, "EXAM LOCKED - IDENTITY MISMATCH",
