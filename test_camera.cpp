@@ -93,6 +93,35 @@ cv::Mat stringToEmbedding(const std::string& str) {
     sqlite3_finalize(stmt);
     return found;
 }
+// ===== ดึงนักศึกษาที่ลงทะเบียนไว้ทุกคน (ใช้ตอนสแกนหน้าเพื่อระบุตัวตน) =====
+struct EnrolledStudent {
+    std::string id;
+    std::string name;
+    cv::Mat embedding;
+};
+
+std::vector<EnrolledStudent> loadAllStudents(sqlite3* db) {
+    std::vector<EnrolledStudent> result;
+    const char* sql = "SELECT student_id, name, embedding FROM students;";
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+        std::cerr << "[DB Error] prepare ล้มเหลว: " << sqlite3_errmsg(db) << std::endl;
+        return result;
+    }
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+        const unsigned char* id   = sqlite3_column_text(stmt, 0);
+        const unsigned char* name = sqlite3_column_text(stmt, 1);
+        const unsigned char* emb  = sqlite3_column_text(stmt, 2);
+        if (!id || !name || !emb) continue; // ข้ามแถวที่ข้อมูลไม่ครบ
+        EnrolledStudent s;
+        s.id = reinterpret_cast<const char*>(id);
+        s.name = reinterpret_cast<const char*>(name);
+        s.embedding = stringToEmbedding(reinterpret_cast<const char*>(emb));
+        result.push_back(s);
+    }
+    sqlite3_finalize(stmt);
+    return result;
+}
 // ===== escape string ให้ปลอดภัยสำหรับใส่ใน JSON =====
 std::string jsonEscape(const std::string& s) {
     std::string out;
@@ -204,9 +233,7 @@ int main() {
         return -1;
     }
 
-std::string STUDENT_ID;
-std::cout << "รหัสนักศึกษา: ";
-std::getline(std::cin, STUDENT_ID);
+std::string STUDENT_ID = "unknown"; // จะถูกตั้งค่าจากผลสแกนหน้า
 
     // ===== Phase 3: ตั้งค่า export JSON =====
     const std::string STATUS_JSON_PATH = "C:/Users/Administrator/Desktop/Smartdesk/status.json";
@@ -252,17 +279,19 @@ std::getline(std::cin, STUDENT_ID);
         return -1;
     }
 
-    // ===== ดึง embedding ของนักศึกษาที่ลงทะเบียนไว้ =====
-    cv::Mat storedEmbedding;
-    std::string storedName;
-    if (!loadStudentEmbedding(db, STUDENT_ID, storedEmbedding, storedName)) {
-        std::cerr << "ไม่พบนักศึกษารหัส " << STUDENT_ID << " กรุณาลงทะเบียนก่อน (enroll_student.exe)" << std::endl;
-
-        
+    // ===== โหลดนักศึกษาทุกคนที่ลงทะเบียนไว้ =====
+    std::vector<EnrolledStudent> students = loadAllStudents(db);
+    if (students.empty()) {
+        std::cerr << "ยังไม่มีนักศึกษาที่ลงทะเบียน กรุณาลงทะเบียนก่อน (enroll_student.exe)" << std::endl;
         sqlite3_close(db);
         return -1;
     }
-    std::cout << "พบข้อมูล: " << storedName << " (" << STUDENT_ID << ") - เริ่มตรวจสอบตัวตน..." << std::endl;
+    std::cout << "โหลดนักศึกษาที่ลงทะเบียนแล้ว " << students.size()
+              << " คน - เริ่มสแกนหน้าเพื่อระบุตัวตน..." << std::endl;
+
+    // ค่าชุดนี้จะถูกตั้งหลังสแกนผ่าน แล้ว re-verify ใช้ต่อ (เทียบกับคนนี้คนเดียว)
+    cv::Mat storedEmbedding;
+    std::string storedName;
 
     // ===== Verification loop: auto-verify เมื่อเจอ 1 หน้าชัดเจนต่อเนื่อง =====
     detector->setInputSize(cv::Size((int)cap.get(cv::CAP_PROP_FRAME_WIDTH),
@@ -301,18 +330,31 @@ std::getline(std::cin, STUDENT_ID);
             recognizer->feature(alignedFace, liveFeature);
             liveFeature = liveFeature.clone();
 
-            double score = recognizer->match(storedEmbedding, liveFeature, cv::FaceRecognizerSF::FR_COSINE);
-            verified = (score > COSINE_THRESHOLD);
+            // 1:N เทียบกับทุกคน เลือกคนที่คะแนนสูงสุด
+            double score = -1.0;
+            int bestStudent = -1;
+            for (size_t i = 0; i < students.size(); i++) {
+                double s = recognizer->match(students[i].embedding, liveFeature,
+                                             cv::FaceRecognizerSF::FR_COSINE);
+                if (s > score) { score = s; bestStudent = (int)i; }
+            }
+            verified = (bestStudent >= 0 && score > COSINE_THRESHOLD);
 
             if (verified) {
+                // ผูกรอบสอบนี้กับคนที่ระบุได้ ส่วน re-verify จะใช้ค่าชุดนี้ต่อ
+                STUDENT_ID      = students[bestStudent].id;
+                storedName      = students[bestStudent].name;
+                storedEmbedding = students[bestStudent].embedding.clone();
+
                 std::cout << "[VERIFIED] " << storedName << " (" << STUDENT_ID << ") score=" << score << std::endl;
                 logEvent(db, STUDENT_ID, "identity_verified", 0,
                          "ยืนยันตัวตนสำเร็จ score=" + std::to_string(score));
             } else {
-                std::cout << "[MISMATCH] " << storedName << " (" << STUDENT_ID << ") score=" << score
-                         << " - ล็อกการสอบ" << std::endl;
+                storedName = "ไม่รู้จัก";
+                std::cout << "[UNKNOWN] ไม่พบบุคคลนี้ในระบบ คะแนนสูงสุด=" << score
+                          << " - ล็อกการสอบ" << std::endl;
                 logEvent(db, STUDENT_ID, "identity_mismatch", 5,
-                    "ตรวจพบบุคคลไม่ตรงกับที่ลงทะเบียน score=" + std::to_string(score));
+                         "ไม่พบบุคคลนี้ในระบบ คะแนนสูงสุด=" + std::to_string(score));
 
                  cv::imwrite(MISMATCH_PHOTO_PATH, verifyFrame);   // ← เพิ่มบรรทัดนี้
 
